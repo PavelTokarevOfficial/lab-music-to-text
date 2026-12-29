@@ -47,7 +47,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="Vocal Lab API",
-    description="Быстрое выделение вокала без нейросетей: центр-канал + гармоническая фильтрация.",
+    description="Выделение вокала лёгкой нейросетью MDX-Net Voc_FT через ONNX Runtime (CPU).",
     version=__version__,
     lifespan=lifespan,
 )

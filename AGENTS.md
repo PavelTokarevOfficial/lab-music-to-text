@@ -32,6 +32,15 @@
 - 57 pytest-тестов проходят в контейнере. Стенд качества — 5 треков с эталонным вокалом + синтетика; цифры v2→v3 и ограничения — в `README.md`.
 - Владелец **не удовлетворён качеством** DSP и хочет тестировать нейросети, квантованные модели и другие варианты — этим занимаются экспериментальные ветки, а не `main`.
 
+### Текущая ветка `exp/neural-mdxnet-onnx` (MDX-Net ONNX, на прослушивании у владельца)
+
+- В `backend/app/separator.py` DSP заменён на `MdxOnnxEngine` (UVR-MDX-NET-Voc_FT.onnx, 66 762 490 Б, SHA-256 `534b2070…ce111`, ONNX Runtime 1.32.0 CPU, 8 потоков, `enable_cpu_mem_arena=False`). Веса в git/образ не входят: скачиваются в `/app/data/models` (или `LAB_MODELS_DIR`) при первом задании, проверяются по SHA-256; override — `LAB_MDX_MODEL_PATH`, `LAB_MDX_MODEL_URL`, `LAB_MDX_THREADS`.
+- Runtime-образ — `python:3.12-slim` + ffmpeg + `onnxruntime==1.32.0` + NumPy; образ **1,02 ГБ** (на `main` 383 МБ). `describe_engine()` → `onnx-mdxnet` / `UVR-MDX-NET-Voc_FT (ONNX Runtime, CPU)`, `ALGORITHM_INFO.id = mdxnet_voc_ft_onnx`. Контракт API/UI не менялся.
+- Замеры на том же стенде: 20 с — **39–51 с в зависимости от нагрузки CPU** (на свободном CPU 39–41 с, первый запуск 49,7 с с загрузкой и скачиванием весов), ×0,40–0,51 RTF, пик RSS 1,34 ГиБ; 4 мин — **430 с (7:10)**, ×0,56 RTF, пик RSS 1,64 ГиБ. Один чанк ≈ 8,5–9,7 с на 8 потоках; 4 чанка на 20 с, 42 на 4 мин (overlap 0.02).
+- Качество на стенде из 5 треков (среднее): SNR **7,20 дБ** против 0,86 у DSP v3, корреляция 0,874 против 0,721, утечка инструментала −16,92 против −10,14 дБ, утечка баса −31,61 против −16,16 дБ. Тон 440 Гц + шум 12 дБ после MP3: 31,7 дБ против 16,5. `only_time_reverb` по-прежнему сложный (−8,1 дБ утечки).
+- Тесты: **55 passed, 1 skipped** (медленный тест с реальной моделью включается `LAB_TEST_MDX_MODEL=/path/to/UVR-MDX-NET-Voc_FT.onnx`). В `test_utils.py` DSP-регрессии заменены на roundtrip STFT/ISTFT, константы модели, скачивание/checksum и ffmpeg-тесты.
+- Журнал эксперимента (гипотеза, происхождение/лицензия весов, что изменено, все замеры, ограничения, следующий шаг) — в [`docs/neural.md`](docs/neural.md), раздел «Эксперимент `exp/neural-mdxnet-onnx`». В `main` ветку не сливать; перенос — только новым коммитом/squash-PR после явного решения владельца.
+
 ### Ключевые файлы
 
 | Файл | Назначение |
@@ -78,7 +87,7 @@ docker run -d --name vocal-lab -p 8000:8000 \
 curl -s http://127.0.0.1:8000/api/health
 python3 scripts/smoke.py "/tmp/demo_mardy20s.flac"
 
-# тесты (pytest только внутри образа; 57 passed на main)
+# тесты (pytest только внутри образа; 57 passed на main; 55 passed + 1 skipped в exp/neural-mdxnet-onnx)
 docker run --rm --entrypoint sh \
   -v "$PWD/backend/tests:/app/backend/tests:ro" \
   -v "$PWD/backend/pytest.ini:/app/backend/pytest.ini:ro" \

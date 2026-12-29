@@ -8,8 +8,8 @@ RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
-# ---------- 2. Runtime (FastAPI + ffmpeg + NumPy) ----------
-FROM python:3.12-alpine AS runtime
+# ---------- 2. Runtime (FastAPI + ffmpeg + ONNX Runtime) ----------
+FROM python:3.12-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -21,7 +21,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-RUN apk add --no-cache ffmpeg
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY backend/requirements.txt /app/backend/requirements.txt
 RUN pip install --upgrade pip && pip install -r /app/backend/requirements.txt
@@ -29,7 +31,7 @@ RUN pip install --upgrade pip && pip install -r /app/backend/requirements.txt
 COPY backend/app /app/backend/app
 COPY --from=frontend /web/dist /app/static
 
-RUN mkdir -p /app/data/tracks
+RUN mkdir -p /app/data/tracks /app/data/models
 
 EXPOSE 8000
 

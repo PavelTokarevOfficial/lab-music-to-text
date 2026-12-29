@@ -14,6 +14,7 @@ def _env_path(name: str, default: Path) -> Path:
 
 DATA_DIR = _env_path("LAB_DATA_DIR", REPO_DIR / "data")
 TRACKS_DIR = DATA_DIR / "tracks"
+MODELS_DIR = _env_path("LAB_MODELS_DIR", DATA_DIR / "models")
 DB_PATH = DATA_DIR / "lab-v2.sqlite3"
 STATIC_DIR = _env_path("LAB_STATIC_DIR", REPO_DIR / "static")
 
@@ -61,5 +62,5 @@ MIME_TYPES = {
 
 
 def ensure_directories() -> None:
-    for directory in (DATA_DIR, TRACKS_DIR):
+    for directory in (DATA_DIR, TRACKS_DIR, MODELS_DIR):
         directory.mkdir(parents=True, exist_ok=True)

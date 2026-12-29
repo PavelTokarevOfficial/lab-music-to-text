@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from . import audio_utils, config, db
-from .separator import extract_vocals
+from .separator import MdxOnnxEngine
 
 logger = logging.getLogger(__name__)
 
@@ -18,18 +18,21 @@ class VocalEngine(Protocol):
     def separate(self, source: Path, destination: Path) -> float: ...
 
 
-class FastVocalEngine:
-    """Runs the NumPy DSP extractor; no models, no warm-up."""
+class NeuralVocalEngine:
+    """Runs the MDX-Net ONNX extractor (model is loaded lazily on first track)."""
+
+    def __init__(self) -> None:
+        self._engine = MdxOnnxEngine()
 
     def separate(self, source: Path, destination: Path) -> float:
-        return extract_vocals(source, destination)
+        return self._engine.separate(source, destination)
 
 
 class VocalWorker:
     """Single background worker processing the FIFO queue of uploaded tracks."""
 
     def __init__(self, engine: VocalEngine | None = None) -> None:
-        self.engine: VocalEngine = engine or FastVocalEngine()
+        self.engine: VocalEngine = engine or NeuralVocalEngine()
         self._queue: deque[str] = deque()
         self._queued: set[str] = set()
         self._lock = threading.Lock()
@@ -145,4 +148,4 @@ class VocalWorker:
 
 
 def describe_engine() -> dict[str, Any]:
-    return {"name": "numpy-dsp", "device": "CPU", "algorithm": "center + lowcut + harmonic + soft-comb + guarded-gate"}
+    return {"name": "onnx-mdxnet", "device": "CPU", "algorithm": "UVR-MDX-NET-Voc_FT (ONNX Runtime, CPU)"}

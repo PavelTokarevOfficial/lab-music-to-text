@@ -17,13 +17,13 @@ def wait_ready(client, track_id: str) -> dict[str, Any]:
 
 
 # ----------------------------------------------------------------- health
-def test_health_reports_fast_dsp_engine(make_lab) -> None:
+def test_health_reports_mdxnet_engine(make_lab) -> None:
     lab = make_lab()
     payload = lab.client.get("/api/health").json()
     assert payload["status"] == "ok"
-    assert payload["engine"]["name"] == "numpy-dsp"
-    assert payload["engine"]["algorithm"] == "center + lowcut + harmonic + soft-comb + guarded-gate"
-    assert payload["algorithm"]["id"] == "center_harmonic"
+    assert payload["engine"]["name"] == "onnx-mdxnet"
+    assert payload["engine"]["algorithm"] == "UVR-MDX-NET-Voc_FT (ONNX Runtime, CPU)"
+    assert payload["algorithm"]["id"] == "mdxnet_voc_ft_onnx"
     assert payload["worker"] == {"pending": 0, "processing": False}
     assert payload["limits"]["max_upload_mb"] == 5
 
@@ -58,7 +58,7 @@ def test_upload_extracts_vocal_and_lists_track(make_lab) -> None:
     assert lab.engine.calls == [track_id]
 
     listing = lab.client.get("/api/tracks").json()
-    assert listing["algorithm"]["id"] == "center_harmonic"
+    assert listing["algorithm"]["id"] == "mdxnet_voc_ft_onnx"
     assert len(listing["tracks"]) == 1
     summary = listing["tracks"][0]
     assert summary["id"] == track_id

@@ -1,130 +1,214 @@
-"""Fast non-neural vocal extractor.
+"""Vocal extraction with the lightweight MDX-Net ONNX model.
 
-The algorithm works on a stereo mix in six steps, using only NumPy and ffmpeg:
+Model: **UVR-MDX-NET-Voc_FT** (MDX-Net, 64 MB, single vocals stem), run with
+ONNX Runtime on CPU. No PyTorch, no GPU. Inference follows the original UVR /
+python-audio-separator pipeline:
 
-1. **Center extraction.** A vocal in a typical stereo mix sits in the centre
-   (equal in both channels), while guitars, keys and reverb tails are spread
-   wider. For every STFT bin we estimate inter-channel coherence and loudness
-   balance, turn that into a soft centre mask and keep only the centre part.
-2. **Steep low cut.** A zero-phase Butterworth-magnitude high-pass of order
-   12 at 215 Hz removes bass and kick (-3 dB at 215 Hz, 72 dB/oct in the
-   stopband, almost transparent from ~250 Hz up), so the chest range of the
-   voice survives while sub-bass and the kick thump disappear.
-3. **Harmonic emphasis (HPSS).** Median filtering along frequency removes
-   broadband transients (drums, hi-hats, clicks); mixing in the harmonic mask
-   suppresses percussive hits that also happen to sit in the centre.
-4. **Gentle harmonic comb.** A YIN pitch tracker follows the vocal and a soft,
-   shallow comb slightly favours the harmonic partials. It is weighted by YIN
-   confidence, has a single fixed floor (0.40 below 200 Hz, 0.60 above
-   500 Hz) and never switches on and off abruptly, so wrong pitch estimates
-   only produce a mild tilt instead of metallic notches.
-5. **Guarded spectral noise gate.** A per-bin floor estimated from the 25th
-   percentile is subtracted softly, but only from bins that actually have a
-   large gap between their floor and their peak. Steady tones, sustained
-   vowels and pads are left alone. The gain is smoothed across frequency and
-   time (fast close, slow open), which removes hiss without musical noise.
-6. **Tone shaping, smoothing, normalisation and MP3 encoding.** Gentle
-   zero-phase shelves add presence (+1.5 dB above 2.5 kHz) and air (+1.0 dB
-   above 6 kHz) back to the mask so the voice does not sound dull. The mask is
-   smoothed over time to suppress frame-to-frame flicker, the result is
-   peak-normalised and encoded with ffmpeg to 44.1 kHz stereo MP3, 192 kbit/s.
+1. Decode the track with ffmpeg to 44.1 kHz stereo float32.
+2. Peak-normalise the mix to 0.9, split it into ~5.9 s chunks with a tiny
+   overlap, and compute a centre-padded Hann STFT (n_fft=7680, hop=1024,
+   3072 frequency bins, 256 frames per chunk).
+3. Run the ONNX model on each chunk: input ``(1, 4, 3072, 256)`` with real /
+   imaginary parts for both channels; the first three bins are zeroed.
+4. Inverse STFT, overlap-add with a Hann window and divide by the window
+   envelope. Restore the input peak, normalise the result to 0.92 and encode
+   MP3 44.1 kHz stereo 192 kbit/s with ffmpeg.
 
-There are no neural networks, no model downloads and no GPU/CPU warm-up: a
-20-second clip is processed in under two seconds on a laptop CPU, a 4-minute
-track in about 18 seconds. All heavy operations are chunked over time, so
-memory stays well below 1 GB even for multi-minute tracks.
+The weights are not shipped in git or the image. On the first run they are
+downloaded into the data volume (``/app/data/models``) and checked by SHA-256.
 """
 
 from __future__ import annotations
 
+import hashlib
+import logging
+import os
 import subprocess
 import tempfile
+import threading
 import time
+import urllib.request
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
+from . import config
+
+logger = logging.getLogger(__name__)
+
 SR = 44100
-N_FFT = 2048
-HOP = 512
+N_FFT = 7680
+HOP = 1024
+DIM_F = 3072
+DIM_T = 256
+N_BINS = N_FFT // 2 + 1
+TRIM = N_FFT // 2
+CHUNK_SIZE = HOP * (DIM_T - 1)  # 261120 samples, ~5.9 s
+GEN_SIZE = CHUNK_SIZE - 2 * TRIM
+ZEROED_BINS = 3
 
-# Centre mask.
-COHERENCE_THRESHOLD = 0.25
-
-# Steep zero-phase low cut (Butterworth magnitude, 6 * order dB/oct) and tone shaping.
-LOW_CUT_HZ = 215.0
-LOW_CUT_ORDER = 12
-PRESENCE_FREQ_HZ = 2500.0
-PRESENCE_GAIN_DB = 1.5
-AIR_FREQ_HZ = 6000.0
-AIR_GAIN_DB = 1.0
-
-# Harmonic/percussive separation.
-HARMONIC_MEDIAN_FRAMES = 3
-PERCUSSIVE_MEDIAN_BINS = 13
-HARMONIC_WEIGHT = 0.70
-HARMONIC_EXPONENT = 2.0
-
-# Gentle harmonic comb driven by YIN pitch tracking.
-YIN_FMIN = 80.0
-YIN_FMAX = 700.0
-YIN_THRESHOLD = 0.15
-YIN_CHUNK_FRAMES = 256
-F0_MEDIAN_FRAMES = 5
-COMB_FLOOR_LOW_HZ = 0.40
-COMB_FLOOR_HIGH_HZ = 0.60
-COMB_FLOOR_RAMP_START_HZ = 200.0
-COMB_FLOOR_RAMP_END_HZ = 500.0
-COMB_SIGMA = 0.09
-COMB_MIN_SIGMA_HZ = 18.0
-COMB_CONFIDENCE_LO = 0.15
-COMB_CONFIDENCE_HI = 0.35
-COMB_CONFIDENCE_SMOOTH_FRAMES = 5
-
-# Guarded spectral noise gate.
-NOISE_GATE_PERCENTILE = 25
-NOISE_GATE_PEAK_PERCENTILE = 90
-NOISE_GATE_OVERSUBTRACT = 2.5
-NOISE_GATE_FLOOR = 0.25
-# A bin is gated only when floor / peak is below TRIGGER_HI (fully at TRIGGER_LO).
-# Steady tones and pads have a high floor-to-peak ratio and are left untouched.
-NOISE_GATE_TRIGGER_LO = 0.55
-NOISE_GATE_TRIGGER_HI = 0.80
-NOISE_GATE_TRIGGER_SMOOTH_BINS = 3
-NOISE_GATE_LOW_CUT_HZ = 200.0
-# Gain smoothing: close quickly (stop noise), open slowly (avoid pumping).
-NOISE_GATE_CLOSE_FRAMES = 1.0
-NOISE_GATE_OPEN_FRAMES = 8.0
-NOISE_GATE_SMOOTH_FRAMES = 5
-NOISE_GATE_SMOOTH_BINS = 3
-# If the masked track has almost no dynamics (steady test tone, continuous
-# drone), the floor is close to the signal and gating would erase it. Disable
-# the gate smoothly for such signals.
-NOISE_GATE_MIN_DYNAMIC_DB = 3.0
-NOISE_GATE_FULL_DYNAMIC_DB = 9.0
-
-# Final mask smoothing over time (3 frames = 35 ms) suppresses frame flicker.
-MASK_SMOOTH_FRAMES = 3
-
+# 0.25 (the python-audio-separator default) needs 6 chunks for 20 s and 55 for
+# 4 min; 0.02 still gives a smooth crossfade but only 4 and 42 chunks, and the
+# quality on the 5-track stand is identical (18.83 vs 18.80 dB SNR on mardy).
+OVERLAP = 0.02
+INPUT_NORMALIZATION_PEAK = 0.9
 TARGET_PEAK = 0.92
 OUTPUT_BITRATE = "192k"
-HPSS_CHUNK_FRAMES = 1024
+
+MODEL_FILENAME = "UVR-MDX-NET-Voc_FT.onnx"
+MODEL_URL = (
+    "https://github.com/TRvlvr/model_repo/releases/download/"
+    "all_public_uvr_models/UVR-MDX-NET-Voc_FT.onnx"
+)
+MODEL_SHA256 = "534b2070fcc7df514b13ef660dc8cbb328679c2374d04354a5c42bb14ecce111"
+MODEL_SIZE_BYTES = 66_762_490
 
 ALGORITHM_INFO = {
-    "id": "center_harmonic",
-    "name": "Центр + гармоника + мягкий гребень",
+    "id": "mdxnet_voc_ft_onnx",
+    "name": "MDX-Net Voc_FT (нейросеть, ONNX Runtime)",
     "summary": (
-        "Без нейросетей: центр-канал, крутой срез низа, гармоническая "
-        "фильтрация, мягкий гребень по тону и щадящий шумовой порог."
+        "Лёгкая модель UVR-MDX-NET-Voc_FT (64 МБ) на ONNX Runtime, только CPU: "
+        "без PyTorch и GPU. Веса скачиваются в volume при первом запуске."
     ),
 }
 
+_VERIFY_LOCK = threading.Lock()
+_SESSION_LOCK = threading.Lock()
+_VERIFIED: set[tuple[str, int, int]] = set()
+_SESSION_CACHE: dict[tuple[str, int, int, int], Any] = {}
+
 
 class SeparationError(Exception):
-    """Raised when ffmpeg or the DSP pipeline fails."""
+    """Raised when the model, ffmpeg or the separation pipeline fails."""
 
 
+# --------------------------------------------------------------------------- model file
+def default_model_path() -> Path:
+    override = os.getenv("LAB_MDX_MODEL_PATH")
+    if override:
+        return Path(override).expanduser().resolve()
+    return config.MODELS_DIR / MODEL_FILENAME
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def ensure_model(path: Path | None = None) -> Path:
+    """Return a verified model file, downloading it into the data volume if needed."""
+    target = (path or default_model_path()).resolve()
+    if target.is_file():
+        stat = target.stat()
+        key = (str(target), stat.st_size, stat.st_mtime_ns)
+        if stat.st_size == MODEL_SIZE_BYTES:
+            with _VERIFY_LOCK:
+                verified = key in _VERIFIED
+            if verified:
+                return target
+            if _sha256_file(target) == MODEL_SHA256:
+                with _VERIFY_LOCK:
+                    _VERIFIED.add(key)
+                return target
+        logger.warning("Model file %s has an unexpected size or checksum; re-downloading", target)
+
+    with _VERIFY_LOCK:
+        # Another thread might have finished the download while we waited.
+        if target.is_file() and target.stat().st_size == MODEL_SIZE_BYTES:
+            key = (str(target), target.stat().st_size, target.stat().st_mtime_ns)
+            if key in _VERIFIED:
+                return target
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        partial = target.with_name(target.name + ".part")
+        url = os.getenv("LAB_MDX_MODEL_URL", MODEL_URL)
+        logger.info("Downloading model %s -> %s", url, target)
+        started = time.perf_counter()
+        digest = hashlib.sha256()
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "vocal-lab/0.1"})
+            with urllib.request.urlopen(request, timeout=60) as response, partial.open("wb") as sink:
+                while True:
+                    block = response.read(1024 * 1024)
+                    if not block:
+                        break
+                    sink.write(block)
+                    digest.update(block)
+        except Exception as exc:
+            partial.unlink(missing_ok=True)
+            raise SeparationError(
+                f"Не удалось скачать модель {MODEL_FILENAME} ({type(exc).__name__}: {exc}). "
+                f"Положите файл вручную в {target} или задайте LAB_MDX_MODEL_PATH."
+            ) from exc
+
+        size = partial.stat().st_size
+        checksum = digest.hexdigest()
+        if size != MODEL_SIZE_BYTES or checksum != MODEL_SHA256:
+            partial.unlink(missing_ok=True)
+            raise SeparationError(
+                f"Скачанная модель {MODEL_FILENAME} повреждена: размер {size} Б, "
+                f"SHA-256 {checksum[:16]}… (ожидалось {MODEL_SIZE_BYTES} Б, {MODEL_SHA256[:16]}…)."
+            )
+        partial.replace(target)
+        stat = target.stat()
+        _VERIFIED.add((str(target), stat.st_size, stat.st_mtime_ns))
+        logger.info("Model ready: %s (%.1f MB, %.1fs)", target, size / 1e6, time.perf_counter() - started)
+        return target
+
+
+def _model_threads() -> int:
+    raw = os.getenv("LAB_MDX_THREADS", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            logger.warning("Ignoring invalid LAB_MDX_THREADS=%r", raw)
+    return os.cpu_count() or 4
+
+
+def _load_session(model_file: Path):
+    try:
+        import onnxruntime as ort
+    except ImportError as exc:  # pragma: no cover - depends on the image
+        raise SeparationError("onnxruntime не установлен в окружении") from exc
+
+    stat = model_file.stat()
+    threads = _model_threads()
+    key = (str(model_file), stat.st_size, stat.st_mtime_ns, threads)
+    with _SESSION_LOCK:
+        session = _SESSION_CACHE.get(key)
+        if session is not None:
+            return session
+
+        started = time.perf_counter()
+        options = ort.SessionOptions()
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        options.log_severity_level = 3
+        # The arena keeps ~2 GB of activations for this model; without it the
+        # peak is ~1.3 GB and inference is slightly faster on the ARM stand.
+        options.enable_cpu_mem_arena = False
+        options.intra_op_num_threads = threads
+        options.inter_op_num_threads = 1
+        try:
+            session = ort.InferenceSession(
+                str(model_file), sess_options=options, providers=["CPUExecutionProvider"]
+            )
+        except Exception as exc:
+            raise SeparationError(
+                f"Не удалось загрузить модель {model_file.name}: {type(exc).__name__}: {exc}"
+            ) from exc
+        _SESSION_CACHE.clear()
+        _SESSION_CACHE[key] = session
+        logger.info("Model loaded: %s (onnxruntime %s, threads=%d, %.2fs)", model_file.name, ort.__version__, threads, time.perf_counter() - started)
+        return session
+
+
+# --------------------------------------------------------------------------- audio io
 def _decode_stereo(source: Path) -> np.ndarray:
     command = [
         "ffmpeg",
@@ -143,12 +227,7 @@ def _decode_stereo(source: Path) -> np.ndarray:
     ]
     try:
         with tempfile.TemporaryFile() as raw_file:
-            result = subprocess.run(
-                command,
-                stdout=raw_file,
-                stderr=subprocess.PIPE,
-                timeout=300,
-            )
+            result = subprocess.run(command, stdout=raw_file, stderr=subprocess.PIPE, timeout=300)
             if result.returncode != 0:
                 details = (result.stderr or b"").decode("utf-8", "replace").strip().splitlines()
                 reason = details[-1] if details else "ошибка ffmpeg"
@@ -162,7 +241,7 @@ def _decode_stereo(source: Path) -> np.ndarray:
     if samples.size < 2:
         raise SeparationError("В аудиофайле нет звука")
     samples = samples[: samples.size - samples.size % 2]
-    return samples.reshape(-1, 2).T
+    return samples.reshape(-1, 2).T.copy()
 
 
 def _encode_mp3(destination: Path, audio: np.ndarray) -> None:
@@ -197,471 +276,157 @@ def _encode_mp3(destination: Path, audio: np.ndarray) -> None:
         raise SeparationError(f"Не удалось сохранить MP3 ({reason[:180]})")
 
 
-def _stft(channel: np.ndarray, window: np.ndarray) -> np.ndarray:
-    """Return an ``(bins, frames)`` complex64 STFT, computed in frame chunks."""
-    padded = np.pad(channel, (N_FFT, N_FFT), mode="constant")
-    frames = sliding_window_view(padded, N_FFT)[::HOP]
-    frames_count = frames.shape[0]
-    spectrum = np.empty((N_FFT // 2 + 1, frames_count), dtype=np.complex64)
-    for start in range(0, frames_count, HPSS_CHUNK_FRAMES):
-        end = min(start + HPSS_CHUNK_FRAMES, frames_count)
-        block = frames[start:end] * window
-        spectrum[:, start:end] = np.fft.rfft(block, axis=1).astype(np.complex64).T
-    return spectrum
+# --------------------------------------------------------------------------- STFT / ISTFT
+def _window() -> np.ndarray:
+    """Periodic Hann window matching ``torch.hann_window(..., periodic=True)``."""
+    n = np.arange(N_FFT, dtype=np.float64)
+    return (0.5 - 0.5 * np.cos(2.0 * np.pi * n / N_FFT)).astype(np.float32)
 
 
-def _overlap_norm(frames_count: int, window: np.ndarray) -> np.ndarray:
+def _stft_chunk(chunk: np.ndarray, window: np.ndarray) -> np.ndarray:
+    """``(2, CHUNK_SIZE)`` -> model input ``(1, 4, DIM_F, DIM_T)``."""
+    padded = np.pad(chunk, ((0, 0), (TRIM, TRIM)), mode="reflect")
+    frames = sliding_window_view(padded, N_FFT, axis=1)[:, ::HOP, :]
+    spectrum = np.fft.rfft(frames.astype(np.float32) * window, n=N_FFT, axis=-1)[:, :, :DIM_F]
+    model_input = np.empty((1, 4, DIM_F, spectrum.shape[1]), dtype=np.float32)
+    for channel in range(2):
+        model_input[0, 2 * channel] = spectrum[channel].real.T
+        model_input[0, 2 * channel + 1] = spectrum[channel].imag.T
+    model_input[0, :, :ZEROED_BINS, :] = 0.0
+    return model_input
+
+
+def _envelope(frames_count: int, window: np.ndarray) -> np.ndarray:
     total = N_FFT + HOP * (frames_count - 1)
-    norm = np.zeros(total, dtype=np.float32)
+    envelope = np.zeros(total, dtype=np.float32)
     window_sq = window * window
     for index in range(frames_count):
         start = index * HOP
-        norm[start : start + N_FFT] += window_sq
-    return np.maximum(norm, 1e-8, out=norm)
+        envelope[start : start + N_FFT] += window_sq
+    return np.maximum(envelope, 1e-11, out=envelope)
 
 
-def _overlap_add_block(output: np.ndarray, block: np.ndarray, window: np.ndarray, start_frame: int) -> None:
-    for offset in range(block.shape[0]):
-        begin = (start_frame + offset) * HOP
-        output[begin : begin + N_FFT] += block[offset] * window
+def _istft_chunk(prediction: np.ndarray, window: np.ndarray, envelope: np.ndarray) -> np.ndarray:
+    """``(1, 4, DIM_F, DIM_T)`` -> stereo ``(2, CHUNK_SIZE)``."""
+    prediction = prediction[0]
+    frames_count = prediction.shape[2]
+    spectrum = np.zeros((2, frames_count, N_BINS), dtype=np.complex64)
+    for channel in range(2):
+        real = prediction[2 * channel]
+        imag = prediction[2 * channel + 1]
+        spectrum[channel, :, :DIM_F] = (real + 1j * imag).T
+    blocks = np.fft.irfft(spectrum, n=N_FFT, axis=-1).astype(np.float32)
+    blocks *= window
+    total = N_FFT + HOP * (frames_count - 1)
+    output = np.zeros((2, total), dtype=np.float32)
+    for index in range(frames_count):
+        start = index * HOP
+        output[:, start : start + N_FFT] += blocks[:, index]
+    output /= envelope
+    return output[:, TRIM : TRIM + CHUNK_SIZE]
 
 
-def _istft(spectrum: np.ndarray, length: int, window: np.ndarray, norm: np.ndarray) -> np.ndarray:
-    """Inverse STFT into a length-``length`` signal using a precomputed overlap norm."""
-    frames_count = spectrum.shape[1]
-    total = norm.size
-    output = np.zeros(total, dtype=np.float32)
-    for start in range(0, frames_count, HPSS_CHUNK_FRAMES):
-        end = min(start + HPSS_CHUNK_FRAMES, frames_count)
-        block = np.fft.irfft(spectrum[:, start:end].T, n=N_FFT, axis=1).astype(np.float32)
-        _overlap_add_block(output, block, window, start)
-    output /= norm
-    return output[N_FFT : N_FFT + length]
-
-
-def _istft_masked_mid(
-    left: np.ndarray,
-    right: np.ndarray,
-    mask: np.ndarray,
-    length: int,
+# --------------------------------------------------------------------------- separation
+def _demix(
+    mix: np.ndarray,
+    session: Any,
     window: np.ndarray,
-    norm: np.ndarray,
+    envelope: np.ndarray,
+    overlap: float = OVERLAP,
 ) -> np.ndarray:
-    """ISTFT of the masked mid signal without materialising its full spectrum."""
-    frames_count = left.shape[1]
-    output = np.zeros(norm.size, dtype=np.float32)
-    for start in range(0, frames_count, HPSS_CHUNK_FRAMES):
-        end = min(start + HPSS_CHUNK_FRAMES, frames_count)
-        mid = (left[:, start:end] + right[:, start:end]) * (0.5 * mask[:, start:end])
-        block = np.fft.irfft(mid.T, n=N_FFT, axis=1).astype(np.float32)
-        _overlap_add_block(output, block, window, start)
-    output /= norm
-    return output[N_FFT : N_FFT + length]
+    """Run all chunks of one track. ``mix`` is ``(2, samples)`` float32."""
+    length = mix.shape[1]
+    # Same padding rule as python-audio-separator's MDXSeparator.demix.
+    pad = GEN_SIZE + TRIM - (length % GEN_SIZE)
+    mixture = np.concatenate(
+        (
+            np.zeros((2, TRIM), dtype=np.float32),
+            mix,
+            np.zeros((2, pad), dtype=np.float32),
+        ),
+        axis=1,
+    )
+    step = max(1, int(round((1.0 - overlap) * CHUNK_SIZE)))
+    total_chunks = (mixture.shape[1] + step - 1) // step
 
-
-def _median_axis(values: np.ndarray, size: int, axis: int) -> np.ndarray:
-    pad = size // 2
-    pad_width = [(0, 0), (0, 0)]
-    pad_width[axis] = (pad, pad)
-    padded = np.pad(values, pad_width, mode="edge")
-    windows = sliding_window_view(padded, size, axis=axis)
-    return np.median(windows, axis=-1).astype(np.float32, copy=False)
-
-
-def _smooth_1d(values: np.ndarray, size: int, mode: str = "mean") -> np.ndarray:
-    """Edge-padded moving average or median of a 1-D array."""
-    if size <= 1 or values.size == 0:
-        return values.astype(np.float32, copy=False)
-    pad = size // 2
-    padded = np.pad(values, (pad, pad), mode="edge")
-    windows = sliding_window_view(padded, size)
-    if mode == "median":
-        return np.median(windows, axis=-1).astype(np.float32, copy=False)
-    return np.mean(windows, axis=-1).astype(np.float32, copy=False)
-
-
-def _smooth_axis0(block: np.ndarray, size: int) -> np.ndarray:
-    """Edge-padded moving average along the frequency axis of a (bins, frames) block."""
-    if size <= 1:
-        return block
-    pad = size // 2
-    padded = np.pad(block, ((pad, pad), (0, 0)), mode="edge")
-    windows = sliding_window_view(padded, size, axis=0)
-    return np.mean(windows, axis=-1).astype(np.float32, copy=False)
-
-
-def _frequencies() -> np.ndarray:
-    return np.fft.rfftfreq(N_FFT, 1.0 / SR)[:, None].astype(np.float32)
-
-
-def _low_cut_curve(frequencies: np.ndarray) -> np.ndarray:
-    """Zero-phase Butterworth-magnitude high-pass: -3 dB at fc, 6*order dB/oct."""
-    f = np.maximum(frequencies.astype(np.float64), 1e-3)
-    ratio = (LOW_CUT_HZ / f) ** (2 * LOW_CUT_ORDER)
-    np.minimum(ratio, 1e24, out=ratio)
-    return (1.0 / np.sqrt(1.0 + ratio)).astype(np.float32)
-
-
-def _tone_curve(frequencies: np.ndarray) -> np.ndarray:
-    """Gentle zero-phase high shelves that restore presence and air."""
-    f = np.maximum(frequencies.astype(np.float64), 1e-3)
-    curve = np.ones_like(f)
-    for cutoff, gain_db in ((PRESENCE_FREQ_HZ, PRESENCE_GAIN_DB), (AIR_FREQ_HZ, AIR_GAIN_DB)):
-        if gain_db != 0.0:
-            shelf = 1.0 / (1.0 + (cutoff / f) ** 2)
-            curve *= 10.0 ** (gain_db * shelf / 20.0)
-    return curve.astype(np.float32)
-
-
-def _center_mask(left: np.ndarray, right: np.ndarray, spectral_curve: np.ndarray) -> np.ndarray:
-    """Soft mask from inter-channel coherence, loudness balance and spectral shaping."""
-    frames = left.shape[1]
-    mask = np.empty(left.shape, dtype=np.float32)
-    span = 1.0 - COHERENCE_THRESHOLD
-    for start in range(0, frames, HPSS_CHUNK_FRAMES):
-        end = min(start + HPSS_CHUNK_FRAMES, frames)
-        l = left[:, start:end]
-        r = right[:, start:end]
-        power_l = l.real * l.real + l.imag * l.imag
-        power_r = r.real * r.real + r.imag * r.imag
-        cross = l.real * r.real + l.imag * r.imag
-        coherence = np.clip((2.0 * cross) / (power_l + power_r + 1e-12), 0.0, 1.0)
-        mag_l = np.sqrt(power_l)
-        mag_r = np.sqrt(power_r)
-        balance = 1.0 - np.abs(mag_l - mag_r) / (mag_l + mag_r + 1e-9)
-        score = coherence * balance
-        block = np.clip((score - COHERENCE_THRESHOLD) / span, 0.0, 1.0)
-        block *= spectral_curve
-        mask[:, start:end] = block
-    return mask
-
-
-def _apply_harmonic_weight(mask: np.ndarray, left: np.ndarray, right: np.ndarray) -> None:
-    """Multiply ``mask`` by the HPSS harmonic weight, chunk by chunk."""
-    frames = mask.shape[1]
-    half = HARMONIC_MEDIAN_FRAMES // 2
-    for start in range(0, frames, HPSS_CHUNK_FRAMES):
-        end = min(start + HPSS_CHUNK_FRAMES, frames)
-        ctx_start = max(0, start - half)
-        ctx_end = min(frames, end + half)
-        l = left[:, ctx_start:ctx_end]
-        r = right[:, ctx_start:ctx_end]
-        magnitude = np.sqrt(
-            0.5 * (l.real * l.real + l.imag * l.imag + r.real * r.real + r.imag * r.imag)
+    result = np.zeros((2, mixture.shape[1]), dtype=np.float32)
+    divider = np.zeros((2, mixture.shape[1]), dtype=np.float32)
+    started = time.perf_counter()
+    for chunk_index, start in enumerate(range(0, mixture.shape[1], step), start=1):
+        end = min(start + CHUNK_SIZE, mixture.shape[1])
+        actual = end - start
+        fade = np.hanning(actual).astype(np.float32)
+        part = mixture[:, start:end]
+        if actual != CHUNK_SIZE:
+            part = np.concatenate(
+                (part, np.zeros((2, CHUNK_SIZE - actual), dtype=np.float32)), axis=1
+            )
+        model_input = _stft_chunk(np.ascontiguousarray(part), window)
+        try:
+            prediction = session.run(None, {"input": model_input})[0]
+        except Exception as exc:
+            raise SeparationError(
+                f"Ошибка инференса MDX-Net на чанке {chunk_index}/{total_chunks}: {type(exc).__name__}: {exc}"
+            ) from exc
+        waves = _istft_chunk(prediction, window, envelope)
+        waves[:, :actual] *= fade
+        divider[:, start:end] += fade
+        result[:, start:end] += waves[:, :actual]
+        logger.info(
+            "MDX chunk %d/%d done (%.1fs elapsed)",
+            chunk_index,
+            total_chunks,
+            time.perf_counter() - started,
         )
-        harmonic = _median_axis(magnitude, HARMONIC_MEDIAN_FRAMES, axis=1)
-        percussive = _median_axis(magnitude, PERCUSSIVE_MEDIAN_BINS, axis=0)
-        del magnitude
-        harmonic_sq = harmonic * harmonic
-        fraction = harmonic_sq / (harmonic_sq + percussive * percussive + 1e-12)
-        del harmonic, percussive, harmonic_sq
-        if HARMONIC_EXPONENT != 1.0:
-            fraction = fraction ** HARMONIC_EXPONENT
-        fraction *= HARMONIC_WEIGHT
-        fraction += 1.0 - HARMONIC_WEIGHT
-        mask[:, start:end] *= fraction[:, start - ctx_start : end - ctx_start]
-        del fraction
+
+    source = result / np.maximum(divider, 1e-8)
+    return source[:, TRIM : TRIM + length]
 
 
-def _estimate_f0(mono: np.ndarray, frames_count: int) -> tuple[np.ndarray, np.ndarray]:
-    """YIN pitch tracker aligned with the STFT frames.
+class MdxOnnxEngine:
+    """Separates one track with UVR-MDX-NET-Voc_FT via ONNX Runtime."""
 
-    Returns ``(f0, confidence)`` where confidence is the minimum normalised
-    difference (lower is more periodic). The first *local minimum* below the
-    threshold is chosen rather than the first crossing, which removes the
-    short-lag bias of a plain first-crossing rule on high notes.
-    """
-    padded = np.pad(mono, (N_FFT, N_FFT), mode="constant")
-    tau_min = max(1, int(np.floor(SR / YIN_FMAX)))
-    tau_max = min(int(np.ceil(SR / YIN_FMIN)), N_FFT - 2)
-    lags = np.arange(tau_max + 1, dtype=np.float64)
-    offsets = np.arange(-2, 3)
-    out = np.empty(frames_count, dtype=np.float32)
-    confidence = np.empty(frames_count, dtype=np.float32)
-    nfft = 2 * N_FFT
-    window_samples = np.arange(N_FFT)
+    def __init__(self, model_path: Path | None = None, overlap: float = OVERLAP) -> None:
+        self.model_path = model_path
+        self.overlap = overlap
 
-    for start in range(0, frames_count, YIN_CHUNK_FRAMES):
-        end = min(start + YIN_CHUNK_FRAMES, frames_count)
-        block = end - start
-        indices = (np.arange(start, end) * HOP)[:, None] + window_samples[None, :]
-        frames = padded[indices].astype(np.float64)
-        frames -= frames.mean(axis=1, keepdims=True)
-        spectrum = np.fft.rfft(frames, n=nfft, axis=1)
-        power = spectrum.real * spectrum.real + spectrum.imag * spectrum.imag
-        del spectrum
-        autocorr = np.fft.irfft(power, n=nfft, axis=1)[:, : tau_max + 1]
-        del power
-        squares = frames * frames
-        suffix = np.cumsum(squares[:, ::-1], axis=1)[:, ::-1]
-        zero_energy = suffix[:, 0]
-        difference = zero_energy[:, None] + suffix[:, : tau_max + 1] - 2.0 * autocorr
-        difference[:, 0] = 0.0
-        del autocorr, squares, suffix
-        cumulative = np.cumsum(difference[:, 1:], axis=1)
-        normalized = np.ones_like(difference)
-        normalized[:, 1:] = difference[:, 1:] * lags[1:][None, :] / np.maximum(cumulative, 1e-12)
-        del difference, cumulative
-        segment = normalized[:, tau_min : tau_max + 1]
-        middle = segment[:, 1:-1]
-        local_min = (middle <= segment[:, :-2]) & (middle <= segment[:, 2:]) & (middle < YIN_THRESHOLD)
-        has_dip = local_min.any(axis=1)
-        first_idx = np.argmax(local_min, axis=1) + 1
-        best_idx = np.argmin(segment, axis=1)
-        tau = tau_min + np.where(has_dip, first_idx, best_idx)
-        # Refine around the chosen lag by checking +/-2 lags.
-        rows = np.arange(block)[:, None]
-        neighbours = np.clip(tau[:, None] + offsets[None, :], tau_min, tau_max)
-        local = normalized[rows, neighbours]
-        tau = tau + offsets[np.argmin(local, axis=1)]
-        row_index = np.arange(block)
-        value = normalized[row_index, tau]
-        left_value = normalized[row_index, np.clip(tau - 1, 0, tau_max)]
-        right_value = normalized[row_index, np.clip(tau + 1, 0, tau_max)]
-        denom = left_value - 2.0 * value + right_value
-        safe_denom = np.where(np.abs(denom) > 1e-12, denom, 1.0)
-        shift = np.where(np.abs(denom) > 1e-12, 0.5 * (left_value - right_value) / safe_denom, 0.0)
-        shift = np.clip(shift, -0.5, 0.5)
-        out[start:end] = (SR / (tau + shift)).astype(np.float32)
-        confidence[start:end] = value.astype(np.float32)
-        del frames, normalized, segment, middle, local_min, neighbours, local
-    return out, confidence
+    def separate(self, source: Path, destination: Path) -> float:
+        started = time.perf_counter()
+        model_file = ensure_model(self.model_path)
+        session = _load_session(model_file)
+        prepared = time.perf_counter()
+
+        mix = _decode_stereo(source)
+        decoded = time.perf_counter()
+        peak = float(np.abs(mix).max())
+        if peak > INPUT_NORMALIZATION_PEAK:
+            mix = mix * (INPUT_NORMALIZATION_PEAK / peak)
+
+        window = _window()
+        envelope = _envelope(DIM_T, window)
+        predicted = _demix(mix, session, window, envelope, overlap=self.overlap) * peak
+        inferred = time.perf_counter()
+
+        out_peak = float(np.abs(predicted).max())
+        if out_peak > 0:
+            predicted = predicted * (TARGET_PEAK / out_peak)
+        _encode_mp3(destination, predicted)
+        finished = time.perf_counter()
+        logger.info(
+            "MDX separated %.1fs audio: model %.2fs, decode %.2fs, inference %.2fs, encode %.2fs, total %.2fs",
+            mix.shape[1] / SR,
+            prepared - started,
+            decoded - prepared,
+            inferred - decoded,
+            finished - inferred,
+            finished - started,
+        )
+        return finished - started
 
 
-def _apply_harmonic_comb(
-    mask: np.ndarray,
-    f0: np.ndarray,
-    confidence: np.ndarray,
-    frequencies: np.ndarray,
-) -> None:
-    """Multiply ``mask`` by a shallow, confidence-weighted comb around f0 harmonics."""
-    f0 = _smooth_1d(f0, F0_MEDIAN_FRAMES, "median")
-    voiced = np.clip(
-        (COMB_CONFIDENCE_HI - confidence) / (COMB_CONFIDENCE_HI - COMB_CONFIDENCE_LO),
-        0.0,
-        1.0,
-    ).astype(np.float32, copy=False)
-    voiced = _smooth_1d(voiced, COMB_CONFIDENCE_SMOOTH_FRAMES, "mean")
-    frames = mask.shape[1]
-    sigma = np.maximum(COMB_SIGMA * frequencies, COMB_MIN_SIGMA_HZ).astype(np.float32)
-    ramp = np.clip(
-        (frequencies - COMB_FLOOR_RAMP_START_HZ)
-        / max(COMB_FLOOR_RAMP_END_HZ - COMB_FLOOR_RAMP_START_HZ, 1e-6),
-        0.0,
-        1.0,
-    )
-    floor = (COMB_FLOOR_LOW_HZ + (COMB_FLOOR_HIGH_HZ - COMB_FLOOR_LOW_HZ) * ramp).astype(np.float32)
-    for start in range(0, frames, HPSS_CHUNK_FRAMES):
-        end = min(start + HPSS_CHUNK_FRAMES, frames)
-        pitch = f0[start:end][None, :]
-        quotient = frequencies / (pitch + 1e-6)
-        distance = np.abs(quotient - np.round(quotient)) * pitch
-        comb = floor + (1.0 - floor) * np.exp(-0.5 * (distance / sigma) ** 2)
-        strength = voiced[start:end][None, :]
-        comb = 1.0 - strength * (1.0 - comb)
-        mask[:, start:end] *= comb.astype(np.float32)
-        del pitch, quotient, distance, comb
-
-
-def _masked_magnitude(
-    left: np.ndarray,
-    right: np.ndarray,
-    mask: np.ndarray,
-    start: int,
-    end: int,
-) -> np.ndarray:
-    l = left[:, start:end]
-    r = right[:, start:end]
-    magnitude = np.sqrt(0.5 * (l.real * l.real + l.imag * l.imag + r.real * r.real + r.imag * r.imag))
-    magnitude *= mask[:, start:end]
-    return magnitude
-
-
-def _percentile_indices(percent: float, frames: int) -> tuple[int, int, float]:
-    position = (percent / 100.0) * (frames - 1)
-    low = int(np.floor(position))
-    high = min(low + 1, frames - 1)
-    return low, high, position - low
-
-
-def _apply_noise_gate(
-    mask: np.ndarray,
-    left: np.ndarray,
-    right: np.ndarray,
-    frequencies: np.ndarray,
-) -> None:
-    """Guarded, smoothed spectral floor subtraction applied in place to ``mask``."""
-    frames = mask.shape[1]
-    bins = mask.shape[0]
-    magnitude = np.empty(mask.shape, dtype=np.float32)
-    energy = np.empty(frames, dtype=np.float64)
-    dynamic_band = (frequencies[:, 0] >= 120.0) & (frequencies[:, 0] <= 7000.0)
-    for start in range(0, frames, HPSS_CHUNK_FRAMES):
-        end = min(start + HPSS_CHUNK_FRAMES, frames)
-        block = _masked_magnitude(left, right, mask, start, end)
-        magnitude[:, start:end] = block
-        energy[start:end] = np.sum(block[dynamic_band, :] ** 2, axis=0, dtype=np.float64)
-        del block
-
-    # Dynamic range of interior frames (the padded edges are not representative).
-    edge = min(4, frames // 4)
-    interior = energy[edge : frames - edge] if frames - 2 * edge >= 8 else energy
-    p90, p10 = np.percentile(interior, [90.0, 10.0]) if interior.size else (0.0, 0.0)
-    dynamic_db = 10.0 * np.log10((p90 + 1e-12) / (p10 + 1e-12)) if p90 > 0 else 0.0
-    del energy
-    strength = (dynamic_db - NOISE_GATE_MIN_DYNAMIC_DB) / (
-        NOISE_GATE_FULL_DYNAMIC_DB - NOISE_GATE_MIN_DYNAMIC_DB
-    )
-    strength = float(np.clip(strength, 0.0, 1.0))
-    if strength <= 0.0:
-        del magnitude
-        return
-
-    # Per-bin floor (25th percentile) and peak (90th percentile) via one in-place partition.
-    low_q, high_q, frac_q = _percentile_indices(NOISE_GATE_PERCENTILE, frames)
-    low_p, high_p, frac_p = _percentile_indices(NOISE_GATE_PEAK_PERCENTILE, frames)
-    kth = sorted({low_q, high_q, low_p, high_p})
-    magnitude.partition(kth, axis=1)
-    noise = magnitude[:, low_q] * (1.0 - frac_q) + magnitude[:, high_q] * frac_q
-    peak = magnitude[:, low_p] * (1.0 - frac_p) + magnitude[:, high_p] * frac_p
-    del magnitude
-
-    # Guard: only bins with a real contrast between floor and peak are gated.
-    contrast = noise / np.maximum(peak, 1e-9)
-    guard = np.clip(
-        (NOISE_GATE_TRIGGER_HI - contrast) / (NOISE_GATE_TRIGGER_HI - NOISE_GATE_TRIGGER_LO),
-        0.0,
-        1.0,
-    ).astype(np.float32)
-    guard = _smooth_1d(guard, NOISE_GATE_TRIGGER_SMOOTH_BINS, "mean")[:, None]
-    band = (frequencies[:, 0] >= NOISE_GATE_LOW_CUT_HZ).astype(np.float32)[:, None]
-    guard *= band
-    noise = noise.astype(np.float32)[:, None]
-
-    over = NOISE_GATE_OVERSUBTRACT * strength
-    floor = NOISE_GATE_FLOOR
-    close_coeff = np.float32(1.0 - np.exp(-1.0 / max(NOISE_GATE_CLOSE_FRAMES, 1e-3)))
-    open_coeff = np.float32(1.0 - np.exp(-1.0 / max(NOISE_GATE_OPEN_FRAMES, 1e-3)))
-    pad = NOISE_GATE_SMOOTH_FRAMES // 2
-    state = None
-    history = None
-    for start in range(0, frames, HPSS_CHUNK_FRAMES):
-        end = min(start + HPSS_CHUNK_FRAMES, frames)
-        count = end - start
-        ctx_end = min(frames, end + pad)
-        block = _masked_magnitude(left, right, mask, start, ctx_end)
-        ratio = noise / np.maximum(block, 1e-9)
-        del block
-        gain = np.sqrt(np.maximum(1.0 - over * ratio * ratio, 0.0))
-        del ratio
-        np.maximum(gain, floor, out=gain)
-        gain = 1.0 - (1.0 - gain) * guard
-        if state is None:
-            state = gain[:, 0].copy()
-        released = np.empty_like(gain)
-        for index in range(ctx_end - start):
-            target = gain[:, index]
-            coeff = np.where(target < state, close_coeff, open_coeff).astype(np.float32)
-            state = state + (target - state) * coeff
-            released[:, index] = state
-        del gain
-
-        # Centred time smoothing using previous frames (history) and look-ahead.
-        if pad > 0:
-            buffer = np.empty((bins, count + 2 * pad), dtype=np.float32)
-            if start > 0:
-                buffer[:, :pad] = history
-            else:
-                buffer[:, :pad] = released[:, :1]
-            buffer[:, pad : pad + count] = released[:, :count]
-            right_context = ctx_end - end
-            if right_context > 0:
-                buffer[:, pad + count : pad + count + right_context] = released[:, count:]
-            if right_context < pad:
-                buffer[:, pad + count + right_context :] = released[:, count - 1 : count]
-            gain = np.mean(sliding_window_view(buffer, NOISE_GATE_SMOOTH_FRAMES, axis=1), axis=-1)
-            del buffer
-        else:
-            gain = released[:, :count]
-        if NOISE_GATE_SMOOTH_BINS > 1:
-            gain = _smooth_axis0(gain.astype(np.float32, copy=False), NOISE_GATE_SMOOTH_BINS)
-        mask[:, start:end] *= gain
-        if end < frames:
-            history = released[:, count - pad : count].copy() if pad > 0 else None
-            state = released[:, count - 1].copy()
-        del released, gain
-
-
-def _smooth_mask_time(mask: np.ndarray, size: int) -> None:
-    """Edge-padded moving average along the frame axis, applied in place and chunked."""
-    pad = size // 2
-    if pad <= 0:
-        return
-    frames = mask.shape[1]
-    bins = mask.shape[0]
-    previous = None
-    for start in range(0, frames, HPSS_CHUNK_FRAMES):
-        end = min(start + HPSS_CHUNK_FRAMES, frames)
-        count = end - start
-        ext = np.empty((bins, count + 2 * pad), dtype=np.float32)
-        if start > 0:
-            ext[:, :pad] = previous
-        else:
-            ext[:, :pad] = mask[:, start : start + 1]
-        ext[:, pad : pad + count] = mask[:, start:end]
-        if end < frames:
-            ext[:, pad + count :] = mask[:, end : min(frames, end + pad)]
-            previous = mask[:, end - pad : end].copy()
-        else:
-            ext[:, pad + count :] = mask[:, end - 1 : end]
-        mask[:, start:end] = np.mean(sliding_window_view(ext, size, axis=1), axis=-1)
-        del ext
+_DEFAULT_ENGINE = MdxOnnxEngine()
 
 
 def extract_vocals(source: Path, destination: Path) -> float:
-    """Extract a vocal stem from ``source`` and write MP3 to ``destination``.
-
-    Returns the wall-clock time spent on decoding, DSP and encoding.
-    """
-    started = time.perf_counter()
-    audio = _decode_stereo(source)
-    length = audio.shape[1]
-
-    window = np.hanning(N_FFT + 1)[:-1].astype(np.float32)
-    left = _stft(audio[0], window)
-    right = _stft(audio[1], window)
-    del audio
-
-    frequencies = _frequencies()
-    low_cut = _low_cut_curve(frequencies)
-    mask = _center_mask(left, right, low_cut)
-    del low_cut
-    _apply_harmonic_weight(mask, left, right)
-
-    norm = _overlap_norm(left.shape[1], window)
-    mono = _istft_masked_mid(left, right, mask, length, window, norm)
-    f0, confidence = _estimate_f0(mono, left.shape[1])
-    del mono
-    _apply_harmonic_comb(mask, f0, confidence, frequencies)
-    del f0, confidence
-    _apply_noise_gate(mask, left, right, frequencies)
-    mask *= _tone_curve(frequencies)
-    del frequencies
-    _smooth_mask_time(mask, MASK_SMOOTH_FRAMES)
-
-    left *= mask
-    right *= mask
-    del mask
-
-    output = np.empty((2, length), dtype=np.float32)
-    output[0] = _istft(left, length, window, norm)
-    del left
-    output[1] = _istft(right, length, window, norm)
-    del right, norm
-
-    peak = float(np.max(np.abs(output))) if output.size else 0.0
-    if peak > 1e-6:
-        output *= TARGET_PEAK / peak
-
-    _encode_mp3(destination, output)
-    return time.perf_counter() - started
+    """Extract vocals from ``source`` into ``destination`` MP3; return elapsed seconds."""
+    return _DEFAULT_ENGINE.separate(source, destination)
