@@ -169,8 +169,7 @@ export default function App() {
     void handleFiles(Array.from(event.dataTransfer.files ?? []))
   }
 
-  const handleDelete = async (id: string, title: string) => {
-    if (!window.confirm(`Удалить трек «${title}»?`)) return
+  const handleDelete = async (id: string) => {
     setActionError(null)
     try {
       await api.remove(id)
@@ -258,7 +257,7 @@ export default function App() {
               <button
                 type="button"
                 className="btn btn--danger"
-                onClick={() => void handleDelete(detail.id, detail.title)}
+                onClick={() => void handleDelete(detail.id)}
                 title="Удалить трек"
               >
                 Удалить
@@ -371,7 +370,7 @@ export default function App() {
                 <button
                   type="button"
                   className="btn btn--danger btn--small"
-                  onClick={() => void handleDelete(track.id, track.title)}
+                  onClick={() => void handleDelete(track.id)}
                   title="Удалить трек"
                 >
                   Удалить
