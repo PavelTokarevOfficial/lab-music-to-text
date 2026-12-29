@@ -564,43 +564,6 @@ export default function App() {
         )}
       </section>
 
-      {detail && (
-        <section className="card workspace" key={detail.id}>
-          <div className="workspace-head">
-            <div>
-              <h2>{detail.title}</h2>
-              <p className="meta">
-                {detail.artist ? `${detail.artist} · ` : ''}
-                {formatClock(detail.duration_sec)} · {formatSize(detail.size_bytes)}
-                {algorithm ? ` · ${algorithm.name}` : ''}
-              </p>
-            </div>
-            <div className="workspace-actions">
-              <StatusBadge
-                status={detail.vocal.status}
-                elapsed={detail.vocal.elapsed_sec}
-                progress={detail.vocal.progress}
-              />
-              <button
-                type="button"
-                className="btn btn--danger"
-                onClick={() => void handleDelete(detail.id)}
-                title="Удалить трек"
-              >
-                Удалить
-              </button>
-            </div>
-          </div>
-
-          <AudioCompare
-            key={detail.id}
-            detail={detail}
-            retrying={retrying}
-            onRetry={() => void handleRetry()}
-          />
-        </section>
-      )}
-
       <section className="card tracks" aria-label="Загруженные треки">
         <div className="tracks-head">
           <h2>Загруженные треки {tracks.length > 0 && <span className="count">{tracks.length}</span>}</h2>
@@ -647,6 +610,44 @@ export default function App() {
           </ul>
         )}
       </section>
+
+      {detail && (
+        <section className="card workspace" key={detail.id}>
+          <div className="workspace-head">
+            <div>
+              <h2>{detail.title}</h2>
+              <p className="meta">
+                {detail.artist ? `${detail.artist} · ` : ''}
+                {formatClock(detail.duration_sec)} · {formatSize(detail.size_bytes)}
+                {algorithm ? ` · ${algorithm.name}` : ''}
+              </p>
+            </div>
+            <div className="workspace-actions">
+              <StatusBadge
+                status={detail.vocal.status}
+                elapsed={detail.vocal.elapsed_sec}
+                progress={detail.vocal.progress}
+              />
+              <button
+                type="button"
+                className="btn btn--danger"
+                onClick={() => void handleDelete(detail.id)}
+                title="Удалить трек"
+              >
+                Удалить
+              </button>
+            </div>
+          </div>
+
+          <AudioCompare
+            key={detail.id}
+            detail={detail}
+            retrying={retrying}
+            onRetry={() => void handleRetry()}
+          />
+        </section>
+      )}
+
     </div>
   )
 }
