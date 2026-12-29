@@ -115,6 +115,26 @@ def test_worker_processes_tracks_in_fifo_order(make_lab) -> None:
     assert engine.calls == [first["id"], second["id"]]
 
 
+def test_progress_is_reported_while_processing(make_lab) -> None:
+    engine = FakeEngine()
+    engine.delay = 0.4
+    lab = make_lab(engine)
+    track_id = upload_wav(lab.client).json()["tracks"][0]["id"]
+
+    processing = wait_for_track(
+        lab.client,
+        track_id,
+        lambda track: track["vocal"]["status"] == "processing" and bool(track["vocal"].get("progress")),
+    )
+    progress = processing["vocal"]["progress"]
+    assert progress == {"stage": "inference", "percent": 42, "message": "Анализ: чанк 1/2"}
+    summary = lab.client.get("/api/tracks").json()["tracks"][0]
+    assert summary["vocal"]["progress"] == progress
+
+    ready = wait_ready(lab.client, track_id)
+    assert ready["vocal"]["progress"] is None
+
+
 # ----------------------------------------------------------------- errors + retry
 def test_error_is_saved_and_retry_requeues(make_lab) -> None:
     engine = FakeEngine()

@@ -29,7 +29,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
@@ -333,6 +333,8 @@ def _demix(
     window: np.ndarray,
     envelope: np.ndarray,
     overlap: float = OVERLAP,
+    on_chunk: Callable[[int, int], None] | None = None,
+    on_chunk_done: Callable[[int, int], None] | None = None,
 ) -> np.ndarray:
     """Run all chunks of one track. ``mix`` is ``(2, samples)`` float32."""
     length = mix.shape[1]
@@ -353,6 +355,8 @@ def _demix(
     divider = np.zeros((2, mixture.shape[1]), dtype=np.float32)
     started = time.perf_counter()
     for chunk_index, start in enumerate(range(0, mixture.shape[1], step), start=1):
+        if on_chunk is not None:
+            on_chunk(chunk_index, total_chunks)
         end = min(start + CHUNK_SIZE, mixture.shape[1])
         actual = end - start
         fade = np.hanning(actual).astype(np.float32)
@@ -378,6 +382,8 @@ def _demix(
             total_chunks,
             time.perf_counter() - started,
         )
+        if on_chunk_done is not None:
+            on_chunk_done(chunk_index, total_chunks)
 
     source = result / np.maximum(divider, 1e-8)
     return source[:, TRIM : TRIM + length]
@@ -386,15 +392,35 @@ def _demix(
 class MdxOnnxEngine:
     """Separates one track with UVR-MDX-NET-Voc_FT via ONNX Runtime."""
 
-    def __init__(self, model_path: Path | None = None, overlap: float = OVERLAP) -> None:
+    def __init__(
+        self,
+        model_path: Path | None = None,
+        overlap: float = OVERLAP,
+        progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         self.model_path = model_path
         self.overlap = overlap
+        self._progress_callback = progress
+
+    def set_progress_callback(self, callback: Callable[[dict[str, Any]], None] | None) -> None:
+        self._progress_callback = callback
+
+    def _report(self, stage: str, percent: int, message: str) -> None:
+        callback = self._progress_callback
+        if callback is None:
+            return
+        try:
+            callback({"stage": stage, "percent": max(0, min(100, int(percent))), "message": message})
+        except Exception:  # pragma: no cover - progress must never break extraction
+            logger.debug("Progress callback failed", exc_info=True)
 
     def separate(self, source: Path, destination: Path) -> float:
         started = time.perf_counter()
+        self._report("model", 0, "Готовим модель…")
         model_file = ensure_model(self.model_path)
         session = _load_session(model_file)
         prepared = time.perf_counter()
+        self._report("decode", 2, "Декодируем аудио…")
 
         mix = _decode_stereo(source)
         decoded = time.perf_counter()
@@ -404,14 +430,34 @@ class MdxOnnxEngine:
 
         window = _window()
         envelope = _envelope(DIM_T, window)
-        predicted = _demix(mix, session, window, envelope, overlap=self.overlap) * peak
+
+        def on_chunk(chunk_index: int, total_chunks: int) -> None:
+            percent = 5 + round(90 * (chunk_index - 1) / max(1, total_chunks))
+            self._report("inference", percent, f"Анализ: чанк {chunk_index}/{total_chunks}")
+
+        def on_chunk_done(chunk_index: int, total_chunks: int) -> None:
+            percent = 5 + round(90 * chunk_index / max(1, total_chunks))
+            self._report("inference", percent, f"Готово: чанк {chunk_index}/{total_chunks}")
+
+        self._report("inference", 5, "Запускаем анализ…")
+        predicted = _demix(
+            mix,
+            session,
+            window,
+            envelope,
+            overlap=self.overlap,
+            on_chunk=on_chunk,
+            on_chunk_done=on_chunk_done,
+        ) * peak
         inferred = time.perf_counter()
+        self._report("encode", 97, "Кодируем MP3…")
 
         out_peak = float(np.abs(predicted).max())
         if out_peak > 0:
             predicted = predicted * (TARGET_PEAK / out_peak)
         _encode_mp3(destination, predicted)
         finished = time.perf_counter()
+        self._report("done", 100, "Готово")
         logger.info(
             "MDX separated %.1fs audio: model %.2fs, decode %.2fs, inference %.2fs, encode %.2fs, total %.2fs",
             mix.shape[1] / SR,

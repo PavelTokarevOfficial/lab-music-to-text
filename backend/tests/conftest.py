@@ -60,9 +60,17 @@ class FakeEngine:
         self.calls: list[str] = []
         self.delay = 0.0
         self.output_bytes = WAV_BYTES
+        self.progress_callback = None
+
+    def set_progress_callback(self, callback) -> None:
+        self.progress_callback = callback
 
     def separate(self, source: Path, destination: Path) -> float:
         self.calls.append(source.parent.name)
+        if callable(self.progress_callback):
+            self.progress_callback(
+                {"stage": "inference", "percent": 42, "message": "Анализ: чанк 1/2"}
+            )
         if self.delay:
             time.sleep(self.delay)
         if self.fail:

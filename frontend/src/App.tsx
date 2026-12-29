@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ChangeEvent, DragEvent } from 'react'
 import { api, errorMessage } from './api'
-import type { AlgorithmInfo, TrackDetail, TrackSummary, UploadError, VocalStatus } from './api'
+import type { AlgorithmInfo, TrackDetail, TrackSummary, UploadError, VocalProgress, VocalStatus } from './api'
 
 const STATUS_TEXT: Record<VocalStatus, string> = {
   queued: 'В очереди',
@@ -49,11 +49,25 @@ function formatDate(iso: string): string {
   return date.toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
 }
 
-function StatusBadge({ status, elapsed }: { status: VocalStatus; elapsed?: number | null }) {
+function StatusBadge({
+  status,
+  elapsed,
+  progress,
+}: {
+  status: VocalStatus
+  elapsed?: number | null
+  progress?: VocalProgress | null
+}) {
+  const label =
+    status === 'ready' && elapsed
+      ? `Готово · ${formatRounding(elapsed)}`
+      : status === 'processing' && progress
+        ? `${STATUS_TEXT[status]} ${progress.percent}%`
+        : STATUS_TEXT[status]
   return (
     <span className={`badge badge--${status}`}>
       {isActive(status) && <span className="spinner" aria-hidden="true" />}
-      {status === 'ready' && elapsed ? `Готово · ${formatRounding(elapsed)}` : STATUS_TEXT[status]}
+      {label}
     </span>
   )
 }
@@ -253,7 +267,11 @@ export default function App() {
               </p>
             </div>
             <div className="workspace-actions">
-              <StatusBadge status={detail.vocal.status} elapsed={detail.vocal.elapsed_sec} />
+              <StatusBadge
+                status={detail.vocal.status}
+                elapsed={detail.vocal.elapsed_sec}
+                progress={detail.vocal.progress}
+              />
               <button
                 type="button"
                 className="btn btn--danger"
@@ -322,9 +340,27 @@ export default function App() {
                   </button>
                 </div>
               ) : (
-                <div className="vocal-state">
+                <div className={`vocal-state${detail.vocal.status === 'processing' ? ' vocal-state--progress' : ''}`}>
                   <span className="spinner" aria-hidden="true" />
-                  <p>{detail.vocal.status === 'processing' ? 'Выделяем вокал…' : 'В очереди…'}</p>
+                  <p>
+                    {detail.vocal.status === 'processing'
+                      ? (detail.vocal.progress?.message ?? 'Выделяем вокал…')
+                      : 'В очереди…'}
+                  </p>
+                  {detail.vocal.status === 'processing' && detail.vocal.progress && (
+                    <>
+                      <div
+                        className="progress"
+                        role="progressbar"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={detail.vocal.progress.percent}
+                      >
+                        <span style={{ width: `${detail.vocal.progress.percent}%` }} />
+                      </div>
+                      <small className="meta">{detail.vocal.progress.percent}%</small>
+                    </>
+                  )}
                 </div>
               )}
             </article>
@@ -363,9 +399,16 @@ export default function App() {
                       {track.artist ? `${track.artist} · ` : ''}
                       {formatClock(track.duration_sec)} · {formatSize(track.size_bytes)}
                       {track.created_at ? ` · ${formatDate(track.created_at)}` : ''}
+                      {track.vocal.status === 'processing' && track.vocal.progress
+                        ? ` · ${track.vocal.progress.message}`
+                        : ''}
                     </span>
                   </span>
-                  <StatusBadge status={track.vocal.status} elapsed={track.vocal.elapsed_sec} />
+                  <StatusBadge
+                    status={track.vocal.status}
+                    elapsed={track.vocal.elapsed_sec}
+                    progress={track.vocal.progress}
+                  />
                 </button>
                 <button
                   type="button"

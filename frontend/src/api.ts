@@ -1,9 +1,16 @@
 export type VocalStatus = 'queued' | 'processing' | 'ready' | 'error'
 
+export interface VocalProgress {
+  stage: string
+  percent: number
+  message: string
+}
+
 export interface VocalSummary {
   status: VocalStatus
   elapsed_sec: number | null
   error: string | null
+  progress: VocalProgress | null
 }
 
 export interface TrackSummary {

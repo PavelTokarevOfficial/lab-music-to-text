@@ -278,6 +278,28 @@ p {
   color: #ffd6d0;
 }
 
+.vocal-state--progress {
+  flex-direction: column;
+  gap: 8px;
+}
+
+.progress {
+  width: 100%;
+  max-width: 320px;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(127, 208, 255, 0.14);
+  overflow: hidden;
+}
+
+.progress span {
+  display: block;
+  height: 100%;
+  background: var(--blue);
+  border-radius: 999px;
+  transition: width 0.4s ease;
+}
+
 .vocal-state pre {
   margin: 0;
   padding: 10px;

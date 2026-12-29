@@ -62,6 +62,14 @@ if config.CORS_ORIGINS:
     )
 
 
+@app.middleware("http")
+async def _no_cache_index(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path in ("/", "/index.html"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
 class UploadProblem(Exception):
     """A user-facing validation/storage problem for one uploaded file."""
 
@@ -80,10 +88,21 @@ def _api_track(track_id: str) -> dict[str, Any]:
     return track
 
 
-def _vocal_summary(row: dict[str, Any] | None) -> dict[str, Any]:
+def _vocal_progress(track_id: str, row: dict[str, Any] | None) -> dict[str, Any] | None:
+    if worker is None or row is None or row["status"] != "processing":
+        return None
+    return worker.get_progress(track_id)
+
+
+def _vocal_summary(track_id: str, row: dict[str, Any] | None) -> dict[str, Any]:
     if row is None:
-        return {"status": "queued", "elapsed_sec": None, "error": None}
-    return {"status": row["status"], "elapsed_sec": row["elapsed_sec"], "error": row["error"]}
+        return {"status": "queued", "elapsed_sec": None, "error": None, "progress": None}
+    return {
+        "status": row["status"],
+        "elapsed_sec": row["elapsed_sec"],
+        "error": row["error"],
+        "progress": _vocal_progress(track_id, row),
+    }
 
 
 def _serialize_track_summary(track: dict[str, Any], vocal: dict[str, Any] | None) -> dict[str, Any]:
@@ -96,7 +115,7 @@ def _serialize_track_summary(track: dict[str, Any], vocal: dict[str, Any] | None
         "size_bytes": track["size_bytes"],
         "artist": track["artist"],
         "format_name": track["format_name"],
-        "vocal": _vocal_summary(vocal),
+        "vocal": _vocal_summary(track["id"], vocal),
     }
 
 
@@ -104,7 +123,7 @@ def _serialize_track_detail(track: dict[str, Any], vocal: dict[str, Any] | None)
     track_id = track["id"]
     ready = bool(vocal and vocal["status"] == "ready" and vocal.get("output_file"))
     vocal_payload: dict[str, Any] = {
-        **_vocal_summary(vocal),
+        **_vocal_summary(track_id, vocal),
         "started_at": vocal.get("started_at") if vocal else None,
         "finished_at": vocal.get("finished_at") if vocal else None,
         "size_bytes": vocal.get("size_bytes") if vocal else None,
@@ -316,6 +335,8 @@ def get_track(track_id: str) -> dict[str, Any]:
 def delete_track(track_id: str) -> Response:
     _api_track(track_id)
     db.delete_track(track_id)
+    if worker is not None:
+        worker.clear_progress(track_id)
     shutil.rmtree(config.TRACKS_DIR / track_id, ignore_errors=True)
     return Response(status_code=204)
 
