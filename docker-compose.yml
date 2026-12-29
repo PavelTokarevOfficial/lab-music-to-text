@@ -1,0 +1,17 @@
+services:
+  vocal-lab:
+    build: .
+    image: vocal-lab:latest
+    container_name: vocal-lab
+    ports:
+      - "8000:8000"
+    environment:
+      LAB_MAX_UPLOAD_MB: "200"
+    volumes:
+      # Keeps uploaded tracks and extracted vocals between restarts.
+      - vocal-lab-data-v2:/app/data
+    restart: unless-stopped
+
+volumes:
+  vocal-lab-data-v2:
+    name: vocal-lab-data-v2

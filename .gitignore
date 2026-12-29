@@ -1,0 +1,50 @@
+.DS_Store
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+node_modules/
+frontend/dist/
+data/
+.devdata/
+*.log
+
+# Секреты и локальные настройки
+.env
+.env.*
+!.env.example
+
+# Веса моделей и чекпоинты (скачиваются в volume, не коммитятся)
+models/
+checkpoints/
+weights/
+*.ckpt
+*.pth
+*.pt
+*.onnx
+*.safetensors
+*.bin
+*.gguf
+*.h5
+*.tflite
+*.onnx.data
+
+# Аудио и тестовые данные (не часть репозитория)
+*.mp3
+*.flac
+*.wav
+*.m4a
+*.aac
+*.ogg
+*.oga
+*.opus
+*.aif
+*.aiff
+*.wma
+
+# Кэши инструментов
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.egg-info/
